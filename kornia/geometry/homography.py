@@ -191,6 +191,9 @@ def symmetric_transfer_error(
         - Argument order as :func:`oneway_transfer_error`.
         - As :func:`oneway_transfer_error`, the error does not depend on the scale of ``H`` and an exact match
           scores exactly 0 with ``squared=False``.
+        - Computed in at least float32 at the promoted dtype of ``pts1``, ``pts2`` and ``H``, and returned in that
+          promoted dtype; invertibility of ``H`` is checked at ``H``'s own at-least-float32 precision so float32
+          quantization noise in a singular homography is not inverted when points are float64.
 
     Args:
         pts1: correspondences from the left images with shape
@@ -213,20 +216,32 @@ def symmetric_transfer_error(
 
     """
     KORNIA_CHECK_SHAPE(H, ["B", "3", "3"])
+    out_dtype = torch.promote_types(torch.promote_types(pts1.dtype, pts2.dtype), H.dtype)
+    work_dtype = torch.promote_types(out_dtype, torch.float32)
+    h_work_dtype = torch.promote_types(H.dtype, torch.float32)
+    max_num = torch.finfo(pts1.dtype).max
+
+    # Promote all operands to one at-least-float32 work dtype so half-precision values stay in range and float64
+    # coordinates are not rounded to float32 before homogeneous division, H^-1, or transfer-error subtraction.
+    pts1 = pts1.to(work_dtype)
+    pts2 = pts2.to(work_dtype)
+    H = H.to(work_dtype)
+
     if pts1.size(-1) == 3:
         pts1 = convert_points_from_homogeneous(pts1)
 
     if pts2.size(-1) == 3:
         pts2 = convert_points_from_homogeneous(pts2)
 
-    max_num = torch.finfo(pts1.dtype).max
     # From Hartley and Zisserman, Symmetric transfer error (4.7)
     # dist = \sum_{i} (d(x, H^-1 x')**2 + d(x', Hx)**2)
     # Shield the *input* of the inverse, not its output: ``inv_ex`` backward is
     # ``-H_inv^T @ grad @ H_inv^T`` over a saved ``H_inv`` full of non-finite values, so masking the
     # result afterwards still leaves ``0 * nan = nan`` in ``H.grad``. The mask is taken on a detached
     # copy so it carries no graph, and the differentiable inverse then only ever sees a valid matrix.
-    _, good_H = safe_inverse_with_mask(H.detach())
+    # Check invertibility at H's own at-least-float32 precision so a rank-deficient float32 matrix is not treated as
+    # invertible due to 1e-7 rounding noise when promoted alongside float64 points.
+    _, good_H = safe_inverse_with_mask(H.detach().to(h_work_dtype))
     eye = torch.eye(3, device=H.device, dtype=H.dtype).expand_as(H)
     H_safe = torch.where(good_H.view(-1, 1, 1), H, eye)
     H_inv_safe, _ = safe_inverse_with_mask(H_safe)
@@ -238,6 +253,7 @@ def symmetric_transfer_error(
     out = there + back
     if not squared:
         out = _sqrt_or_zero(out)
+    out = out.to(out_dtype)
     max_tensor = torch.full_like(out, max_num)
     return torch.where(good_H_reshape, out, max_tensor)
 

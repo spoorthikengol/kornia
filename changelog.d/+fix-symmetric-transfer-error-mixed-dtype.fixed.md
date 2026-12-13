@@ -1,0 +1,1 @@
+`kornia.geometry.symmetric_transfer_error` now promotes all operands to a common at-least-float32 working dtype while checking invertibility at `H`'s at-least-float32 precision, fixing precision loss and batch-path mismatches on mixed `float32`/`float64` inputs.

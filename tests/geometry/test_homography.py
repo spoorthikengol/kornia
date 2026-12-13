@@ -408,6 +408,202 @@ class TestSymmetricTransferError(BaseTester):
         assert pts1.grad is not None
         assert torch.isfinite(pts1.grad).all()
 
+    def test_output_dtype_promotion_and_sentinel(self, device):
+        pairs = [
+            (torch.float16, torch.float16, torch.float32, torch.float32),
+            (torch.float16, torch.float32, torch.float16, torch.float32),
+            (torch.float32, torch.float16, torch.float16, torch.float32),
+            (torch.bfloat16, torch.float16, torch.float16, torch.float32),
+        ]
+        if device.type != "mps":
+            pairs.extend(
+                [
+                    (torch.float32, torch.float32, torch.float64, torch.float64),
+                    (torch.float32, torch.float64, torch.float32, torch.float64),
+                    (torch.float64, torch.float32, torch.float32, torch.float64),
+                    (torch.float16, torch.float64, torch.float16, torch.float64),
+                ]
+            )
+
+        H_base = torch.tensor([[[1.0, 0.0, 3.0], [0.0, 1.0, -2.0], [0.0, 0.0, 1.0]]], dtype=torch.float64)
+        H_sing = torch.zeros(1, 3, 3, dtype=torch.float64)
+        H_cat = torch.cat([H_base, H_sing], dim=0)
+        p1_base = torch.tensor([[[0.0, 0.0], [4.0, 1.0]]], dtype=torch.float64).repeat(2, 1, 1)
+        p2_base = torch.tensor([[[4.0, -2.0], [7.0, 0.0]]], dtype=torch.float64).repeat(2, 1, 1)
+
+        for dt1, dt2, dtH, expected_dt in pairs:
+            p1 = p1_base.to(device=device, dtype=dt1)
+            p2 = p2_base.to(device=device, dtype=dt2)
+            H = H_cat.to(device=device, dtype=dtH)
+            for squared in (True, False):
+                out = symmetric_transfer_error(p1, p2, H, squared=squared)
+                assert out.dtype == expected_dt
+                assert out.device == p1.device
+                expected_valid = 2.0 if squared else 2.0**0.5
+                self.assert_close(out[0], torch.full((2,), expected_valid, device=device, dtype=expected_dt))
+                assert torch.equal(out[1], torch.full((2,), torch.finfo(dt1).max, device=device, dtype=expected_dt))
+
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="float64 is not supported on MPS")
+    def test_mixed_dtype_float64_precision_and_batch_consistency(self, device):
+        H_ill = torch.tensor(
+            [[[1000.0, 1.0, 320.0], [0.0, 1000.0, 240.0], [1e-4, -2e-4, 1.0]]], device=device, dtype=torch.float64
+        )
+        p1_big = torch.tensor([[[500.0, 600.0], [-400.0, 300.0]]], device=device, dtype=torch.float64)
+        p2_big = transform_points(H_ill, p1_big) + torch.tensor(
+            [[[0.5, -0.25], [0.1, 0.2]]], device=device, dtype=torch.float64
+        )
+
+        # (float32, float64, float32) with Euclidean and homogeneous pts1: B=1, B=2 shared, and B=2 batched must agree
+        # with the float64 evaluation of the same quantized inputs in both values and gradients.
+        p1_hom = torch.cat([p1_big, torch.ones_like(p1_big[..., :1])], dim=-1) * 1e-3
+        for p1_src in (p1_big, p1_hom):
+            p1_32 = p1_src.to(torch.float32)
+            H_32 = H_ill.to(torch.float32)
+            for squared in (True, False):
+                p1_ref = p1_32.double().requires_grad_(True)
+                p2_ref = p2_big.clone().requires_grad_(True)
+                H_ref = H_32.double().requires_grad_(True)
+                ref = symmetric_transfer_error(p1_ref, p2_ref, H_ref, squared=squared)
+                g_p1_ref, g_p2_ref, g_H_ref = torch.autograd.grad(ref.sum(), (p1_ref, p2_ref, H_ref))
+
+                p1_b1 = p1_32.clone().requires_grad_(True)
+                p2_b1 = p2_big.clone().requires_grad_(True)
+                H_b1 = H_32.clone().requires_grad_(True)
+                e_b1 = symmetric_transfer_error(p1_b1, p2_b1, H_b1, squared=squared)
+                g_p1_b1, g_p2_b1, g_H_b1 = torch.autograd.grad(e_b1.sum(), (p1_b1, p2_b1, H_b1))
+
+                p1_b2s = p1_32.clone().requires_grad_(True)
+                p2_b2s = p2_big.clone().requires_grad_(True)
+                H_b2s = H_32.repeat(2, 1, 1).requires_grad_(True)
+                e_b2s = symmetric_transfer_error(p1_b2s, p2_b2s, H_b2s, squared=squared)
+                g_p1_b2s, g_p2_b2s, g_H_b2s = torch.autograd.grad(e_b2s[:1].sum(), (p1_b2s, p2_b2s, H_b2s))
+
+                e_b2b = symmetric_transfer_error(
+                    p1_32.repeat(2, 1, 1), p2_big.repeat(2, 1, 1), H_32.repeat(2, 1, 1), squared=squared
+                )
+
+                assert e_b1.dtype == torch.float64
+                assert e_b2s.dtype == torch.float64
+                self.assert_close(e_b1, ref, atol=1e-12, rtol=1e-12)
+                self.assert_close(e_b1, e_b2s[:1], atol=1e-12, rtol=1e-12)
+                self.assert_close(e_b1, e_b2b[:1], atol=1e-12, rtol=1e-12)
+
+                self.assert_close(g_p1_b1, g_p1_ref.to(torch.float32), atol=1e-5, rtol=1e-5)
+                self.assert_close(g_p2_b1, g_p2_ref, atol=1e-12, rtol=1e-12)
+                self.assert_close(g_H_b1, g_H_ref.to(torch.float32), atol=1e-4, rtol=1e-5)
+                self.assert_close(g_p1_b1, g_p1_b2s, atol=1e-5, rtol=1e-5)
+                self.assert_close(g_p2_b1, g_p2_b2s, atol=1e-12, rtol=1e-12)
+                self.assert_close(g_H_b1, g_H_b2s[:1], atol=1e-4, rtol=1e-5)
+
+        # Inverse-amplifying H_down: ensures H_inv_safe is also computed in float64 for both B=1 and B=2 shared.
+        H_down = torch.linalg.inv(H_ill)
+        p1_huge = torch.tensor([[[500000.0, 600000.0], [-400000.0, 300000.0]]], device=device, dtype=torch.float64)
+        p2_small = transform_points(H_down, p1_huge) + torch.tensor(
+            [[[5e-4, -2.5e-4], [1e-4, 2e-4]]], device=device, dtype=torch.float64
+        )
+        for dt1, dt2 in ((torch.float64, torch.float32), (torch.float32, torch.float64)):
+            p1_m = p1_huge.to(dt1)
+            p2_m = p2_small.to(dt2)
+            H_32 = H_down.to(torch.float32)
+            for squared in (True, False):
+                ref = symmetric_transfer_error(p1_m.double(), p2_m.double(), H_32.double(), squared=squared)
+                e_b1 = symmetric_transfer_error(p1_m, p2_m, H_32, squared=squared)
+                e_b2s = symmetric_transfer_error(p1_m, p2_m, H_32.repeat(2, 1, 1), squared=squared)
+                self.assert_close(e_b1, ref, atol=1e-12, rtol=1e-12)
+                self.assert_close(e_b1, e_b2s[:1], atol=1e-12, rtol=1e-12)
+
+        # Half-precision H and pts1 paired with float64 pts2.
+        p1_16 = (p1_big / 100.0).to(torch.float16)
+        H_16 = H_ill.to(torch.float16)
+        p2_64 = transform_points(H_ill, p1_16.double()) + torch.tensor(
+            [[[1e-4, -2e-4], [3e-4, 1e-4]]], device=device, dtype=torch.float64
+        )
+        ref_16 = symmetric_transfer_error(p1_16.double(), p2_64, H_16.double(), squared=False)
+        e_b1_16 = symmetric_transfer_error(p1_16, p2_64, H_16, squared=False)
+        e_b2s_16 = symmetric_transfer_error(p1_16, p2_64, H_16.repeat(2, 1, 1), squared=False)
+        self.assert_close(e_b1_16, ref_16, atol=1e-12, rtol=1e-12)
+        self.assert_close(e_b1_16, e_b2s_16[:1], atol=1e-12, rtol=1e-12)
+
+    @pytest.mark.applies_to(when=lambda p: p["device_name"] != "mps", reason="float64 is not supported on MPS")
+    def test_mixed_dtype_float32_singularity_preserved_with_float64_points(self, device):
+        # Decimal quantization makes det(H_rank2_f32) ~3e-8 in float64; h_work_dtype keeps singularity in float32.
+        H_rank2 = torch.tensor(
+            [[[1.0, 3.0, 7.0], [0.1, 0.3, 0.7], [0.0, 0.0, 1.0]]], device=device, dtype=torch.float32
+        )
+        p1 = torch.tensor([[[1.0, 2.0], [3.0, 4.0]]], device=device, dtype=torch.float64)
+        p2 = torch.tensor([[[4.0, 1.0], [5.0, 4.0]]], device=device, dtype=torch.float64)
+        max_num = torch.finfo(torch.float64).max
+
+        for squared in (True, False):
+            p1_in = p1.clone().requires_grad_(True)
+            p2_in = p2.clone().requires_grad_(True)
+            H_in = H_rank2.clone().requires_grad_(True)
+            out = symmetric_transfer_error(p1_in, p2_in, H_in, squared=squared)
+            assert out.dtype == torch.float64
+            assert torch.equal(out, torch.full_like(out, max_num))
+
+            g_p1, g_p2, g_H = torch.autograd.grad(out.sum(), (p1_in, p2_in, H_in))
+            assert g_p1.dtype == torch.float64
+            assert torch.equal(g_p1, torch.zeros_like(g_p1))
+            assert g_p2.dtype == torch.float64
+            assert torch.equal(g_p2, torch.zeros_like(g_p2))
+            assert g_H.dtype == torch.float32
+            assert torch.equal(g_H, torch.zeros_like(g_H))
+
+    def test_mixed_dtype_combinations_outputs_and_gradients(self, device):
+        dtypes = [torch.float16, torch.bfloat16, torch.float32]
+        if device.type != "mps":
+            dtypes.append(torch.float64)
+
+        H_valid = torch.tensor([[[1.1, 0.2, 5.0], [-0.1, 0.9, -3.0], [2e-3, -1e-3, 1.0]]], dtype=torch.float64)
+        p1_euc = torch.tensor([[[10.0, 20.0], [100.0, 50.0]]], dtype=torch.float64)
+        p2_euc = transform_points(H_valid, p1_euc) + torch.tensor([[[1.0, 0.0], [0.0, -1.0]]], dtype=torch.float64)
+        p1_hom = torch.cat([p1_euc, torch.ones_like(p1_euc[..., :1])], dim=-1) * 2.0
+        p2_hom = torch.cat([p2_euc, torch.ones_like(p2_euc[..., :1])], dim=-1) * 4.0
+
+        H_w0 = torch.tensor([[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, -10.0]]], dtype=torch.float64)
+        p1_w0 = torch.tensor([[[10.0, 20.0], [30.0, 40.0]]], dtype=torch.float64)
+        p2_w0 = torch.tensor([[[1.0, 2.0], [3.0, 4.0]]], dtype=torch.float64)
+
+        H_sing = torch.zeros(1, 3, 3, dtype=torch.float64)
+
+        combo_samples = [
+            (dt1, dt2, dtH) for dt1 in dtypes for dt2 in dtypes for dtH in dtypes if len({dt1, dt2, dtH}) > 1
+        ]
+        for dt1, dt2, dtH in combo_samples:
+            expected_dt = torch.promote_types(torch.promote_types(dt1, dt2), dtH)
+            for case_name, H_src, p1_src, p2_src in (
+                ("valid_euc", H_valid, p1_euc, p2_euc),
+                ("valid_hom", H_valid, p1_hom, p2_hom),
+                ("w0_point", H_w0, p1_w0, p2_w0),
+                ("singular_H", H_sing, p1_w0, p2_w0),
+            ):
+                for batch in (1, 2):
+                    for squared in (True, False):
+                        p1 = p1_src.to(device=device, dtype=dt1).requires_grad_(True)
+                        p2 = p2_src.to(device=device, dtype=dt2).requires_grad_(True)
+                        H = H_src.to(device=device, dtype=dtH)
+                        if batch == 2:
+                            H = H.repeat(2, 1, 1)
+                        H = H.clone().requires_grad_(True)
+
+                        out = symmetric_transfer_error(p1, p2, H, squared=squared)
+                        assert out.dtype == expected_dt
+                        assert out.shape == (batch, 2)
+                        assert not torch.isnan(out).any()
+                        if case_name == "w0_point":
+                            assert torch.isposinf(out[:, 0]).all()
+                            assert torch.isfinite(out[:, 1]).all()
+                        elif case_name == "singular_H":
+                            assert torch.equal(out, torch.full_like(out, torch.finfo(dt1).max))
+                        else:
+                            assert torch.isfinite(out).all()
+
+                        g_p1, g_p2, g_H = torch.autograd.grad(out.sum(), (p1, p2, H))
+                        for g, gdt in ((g_p1, dt1), (g_p2, dt2), (g_H, dtH)):
+                            assert g.dtype == gdt
+                            assert torch.isfinite(g).all()
+
 
 def _projective_homography():
     """A homography with non-zero h31 and h32, in float64 on the CPU (MPS has no float64)."""
